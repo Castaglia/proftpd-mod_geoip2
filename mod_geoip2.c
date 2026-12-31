@@ -1,6 +1,6 @@
 /*
  * ProFTPD: mod_geoip2 -- a module for looking up country/city/etc for clients
- * Copyright (c) 2019-2023 TJ Saunders
+ * Copyright (c) 2019-2026 TJ Saunders
  *
  * This program is free software; you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
@@ -13,8 +13,7 @@
  * GNU General Public License for more details.
  *
  * You should have received a copy of the GNU General Public License
- * along with this program; if not, write to the Free Software
- * Foundation, Inc., 51 Franklin Street, Suite 500, Boston, MA 02110-1335, USA.
+ * along with this program; if not, see <https://www.gnu.org/licenses/>.
  *
  * As a special exemption, TJ Saunders and other respective copyright holders
  * give permission to link this program with OpenSSL, and distribute the
@@ -122,6 +121,7 @@ static geoip_policy_e geoip_policy = GEOIP_POLICY_ALLOW_DENY;
 
 static const char *trace_channel = "geoip2";
 
+static int geoip2_sess_init(void);
 static const char *get_geoip_filter_name(int);
 static const char *get_geoip_filter_value(int);
 
@@ -939,6 +939,9 @@ static void set_geoip_value(const char *key, const char *value) {
       "error setting %s environment variable: %s", key, strerror(errno));
   }
 
+  /* There may already be a value, if a HOST command changed the server. */
+  (void) pr_table_remove(session.notes, key, NULL);
+
   res = pr_table_add_dup(session.notes, pstrdup(session.pool, key),
     (char *) value, 0);
   if (res < 0) {
@@ -1251,6 +1254,27 @@ static void geoip2_restart_ev(const void *event_data, void *user_data) {
   geoip2_mmdbs = make_array(geoip2_pool, 0, sizeof(MMDB_s *));
 }
 
+static void geoip2_sess_reinit_ev(const void *event_data, void *user_data) {
+  int res;
+
+  /* A HOST command changed the main_server pointer; reinitialize ourselves. */
+
+  pr_event_unregister(&geoip2_module, "core.session-reinit",
+    geoip2_sess_reinit_ev);
+
+  /* Reset defaults. */
+  geoip2_engine = FALSE;
+  geoip_policy = GEOIP_POLICY_ALLOW_DENY;
+  (void) close(geoip2_logfd);
+  geoip2_logfd = -1;
+
+  res = geoip2_sess_init();
+  if (res < 0) {
+    pr_session_disconnect(&geoip2_module, PR_SESS_DISCONNECT_CONFIG_ACL,
+      "GeoIP Filters");
+  }
+}
+
 /* Initialization functions
  */
 
@@ -1289,6 +1313,9 @@ static int geoip2_sess_init(void) {
   config_rec *c;
   int res;
   pool *tmp_pool;
+
+  pr_event_register(&geoip2_module, "core.session-reinit",
+    geoip2_sess_reinit_ev, NULL);
 
   c = find_config(main_server->conf, CONF_PARAM, "GeoIPEngine", FALSE);
   if (c != NULL) {
@@ -1343,6 +1370,7 @@ static int geoip2_sess_init(void) {
 
     remove_geoip_tables();
     (void) close(geoip2_logfd);
+    geoip2_logfd = -1;
     destroy_pool(tmp_pool);
     return 0;
   }
@@ -1382,6 +1410,7 @@ static int geoip2_sess_init(void) {
     /* XXX send_geoip_mesg(tmp_pool, mesg) */
 
     (void) close(geoip2_logfd);
+    geoip2_logfd = -1;
     destroy_pool(tmp_pool);
 
     errno = EACCES;
@@ -1389,9 +1418,10 @@ static int geoip2_sess_init(void) {
   }
 
   set_geoip_values();
-
   remove_geoip_tables();
+
   (void) close(geoip2_logfd);
+  geoip2_logfd = -1;
   destroy_pool(tmp_pool);
   return 0;
 }
